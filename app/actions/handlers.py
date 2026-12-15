@@ -15,10 +15,11 @@ import functools
 import hashlib
 import logging
 import math
+import re
 import time
 from datetime import datetime, timezone
 from typing import Dict, List, NamedTuple, Optional, Tuple
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit, urlunsplit
 
 import httpx
 import pydantic
@@ -60,10 +61,48 @@ from .core import action_title
 
 logger = logging.getLogger(__name__)
 
-# The login's password and every data request's session id travel in the URL (the API takes them no other way), and
-# httpx logs every request's URL at INFO, the template's default level. This runner serves only this connector, so
-# the process-wide setting is safe (plan.md section 0).
-logging.getLogger("httpx").setLevel(logging.WARNING)
+
+
+def _without_query(value):
+    """A URL without its query string and fragment; any other value as it is."""
+    if isinstance(value, httpx.URL):
+        return value.copy_with(query=None, fragment=None)
+    if isinstance(value, str) and "://" in value and ("?" in value or "#" in value):
+        parts = urlsplit(value)
+        return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+    return value
+
+
+URL_WITH_QUERY = re.compile(r"://\S*\?")
+
+
+class DropQueryStrings(logging.Filter):
+    """Logs request URLs without their query strings, and drops a record it can't make safe.
+
+    The login's password and every data request's session id travel in the URL's query (the API takes them no other
+    way), and httpx logs every request's URL at INFO, the template's default level: `HTTP Request: GET <url> "..."`,
+    the URL passed as an argument. The template's redaction doesn't reach the service log. Dropping the query keeps
+    the line (the method, address and status of every request, Gundi's included) without the credentials. A record
+    whose message still holds a URL with a query (a format this doesn't know), or that can't be formatted, is not
+    logged at all.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            if isinstance(record.args, tuple):
+                record.args = tuple(_without_query(arg) for arg in record.args)
+            elif isinstance(record.args, dict):
+                record.args = {key: _without_query(value) for key, value in record.args.items()}
+            message = record.getMessage()
+        except Exception:
+            return False
+        return not URL_WITH_QUERY.search(message)
+
+
+# On the logger httpx logs requests through, so it applies whatever handlers the runner configures. httpcore's
+# DEBUG traces carry no URL (checked with httpx 0.28 and httpcore 1.0).
+if not any(isinstance(existing, DropQueryStrings) for existing in logging.getLogger("httpx").filters):
+    logging.getLogger("httpx").addFilter(DropQueryStrings())
 
 state_manager = IntegrationStateManager()
 

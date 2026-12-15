@@ -813,15 +813,52 @@ async def test_the_lock_outlives_the_runners_limit(api, state, sent, warnings, i
 SECRETS = (PASSWORD, "SESSION-1", "SESSION-2", "GUID-xyz-999")
 
 
-def test_the_httpx_logger_is_kept_above_info():
+def test_the_httpx_logger_drops_query_strings():
     """httpx logs every request's URL at INFO, password or session id included."""
-    assert logging.getLogger("httpx").getEffectiveLevel() >= logging.WARNING
+    assert [f for f in logging.getLogger("httpx").filters if isinstance(f, handlers.DropQueryStrings)]
+
+
+def log_record(msg, args):
+    return logging.LogRecord("httpx", logging.INFO, __file__, 1, msg, args, None)
+
+
+@pytest.mark.parametrize("url", [
+    httpx.URL(f"https://api.example.test/api/v1.0/Authentication/UserAuthenticate?username=u&password={PASSWORD}"),
+    f"https://api.example.test/api/v1.0/Authentication/UserAuthenticate?username=u&password={PASSWORD}",
+    httpx.URL("https://api.example.test/api/v1.0/Units/LatestPositionsList?UserIdGuid=GUID-xyz-999&SessionId=SESSION-1"),
+])
+def test_the_filter_keeps_the_request_line_without_its_query(url):
+    record = log_record('HTTP Request: %s %s "%s %d %s"', ("GET", url, "HTTP/1.1", 200, "OK"))
+    assert handlers.DropQueryStrings().filter(record)
+    message = record.getMessage()
+    assert message.startswith("HTTP Request: GET https://api.example.test/api/v1.0/") and message.endswith('200 OK"')
+    assert "?" not in message and not [secret for secret in SECRETS if secret in message]
+
+
+def test_the_filter_keeps_a_gundi_request_line_whole():
+    url = httpx.URL("https://sensors.api.example.test/v2/observations/")
+    record = log_record('HTTP Request: %s %s "%s %d %s"', ("POST", url, "HTTP/1.1", 200, "OK"))
+    assert handlers.DropQueryStrings().filter(record)
+    assert record.getMessage() == (
+        'HTTP Request: POST https://sensors.api.example.test/v2/observations/ "HTTP/1.1 200 OK"')
+
+
+@pytest.mark.parametrize("msg, args", [
+    (f"HTTP Request: GET https://api.example.test/a?password={PASSWORD}", ()),  # a query in the text itself
+    ("HTTP Request: %s %s %d", ("GET",)),  # can't be formatted
+])
+def test_the_filter_drops_a_line_it_cant_make_safe(msg, args):
+    assert handlers.DropQueryStrings().filter(log_record(msg, args)) is False
+
+
+def test_the_filter_passes_other_lines_unchanged():
+    record = log_record("closing %s", ("connection",))
+    assert handlers.DropQueryStrings().filter(record) and record.getMessage() == "closing connection"
 
 
 @pytest.mark.asyncio
 async def test_no_secret_reaches_the_service_log(api, state, sent, warnings, integration, caplog):
     caplog.set_level(logging.DEBUG)
-    logging.getLogger("httpx").setLevel(logging.WARNING)  # as the handler module sets it
     api.add("1001", NOW - MINUTE)
     await pull(integration)
     api.expire_sessions()
@@ -834,6 +871,9 @@ async def test_no_secret_reaches_the_service_log(api, state, sent, warnings, int
     text = caplog.text
     assert not [secret for secret in SECRETS if secret in text]
     assert "UserAuthenticate?" not in text and "LatestPositionsList?" not in text
+    # The requests are still logged, without their queries.
+    assert f"HTTP Request: GET {ENDPOINT}Authentication/UserAuthenticate " in text
+    assert f"HTTP Request: GET {ENDPOINT}Units/LatestPositionsList " in text
 
 
 @pytest.mark.asyncio
