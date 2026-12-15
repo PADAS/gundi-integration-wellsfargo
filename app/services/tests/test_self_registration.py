@@ -11,6 +11,12 @@ from app.services.action_scheduler import crontab_schedule, CrontabSchedule
 api_client = TestClient(app)
 
 
+@pytest.fixture(autouse=True)
+def no_type_description_setting(mocker):
+    # The connector sets its own description; these tests cover the template's fallback.
+    mocker.patch("app.services.self_registration.INTEGRATION_TYPE_DESCRIPTION", None)
+
+
 @pytest.mark.asyncio
 async def test_register_integration_with_slug_setting(
     mocker,
