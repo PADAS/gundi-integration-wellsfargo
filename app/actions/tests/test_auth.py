@@ -354,3 +354,44 @@ async def test_connection_url_is_not_checked_when_the_runner_would_not_check_a_b
         ephemeral_run.reset(token)
     assert result == {"valid_credentials": True}
     assert not resolver.called
+
+
+@pytest.mark.asyncio
+async def test_draft_auth_uses_a_connection_url_on_the_allowlist(mocker, draft_run, url_policy_on):
+    mocker.patch.object(settings, "EPHEMERAL_BASE_URL_ALLOWLIST", ["api.3dtracking.example.test"])
+    resolve_to(mocker, "93.184.216.34")
+    with respx.mock:
+        route = respx.get(LOGIN_URL).mock(return_value=httpx.Response(200, json=LOGGED_IN))
+        result = await check()
+    assert result == {"valid_credentials": True} and route.called
+
+
+@pytest.mark.asyncio
+async def test_draft_test_connection_through_the_runner_refuses_a_private_connection_url(mocker, url_policy_on):
+    """End to end through the runner's draft path, so a template change in how the draft flag reaches the action is
+    caught."""
+    from app.api_schemas import IntegrationState
+    from app.services import action_runner
+    resolve_to(mocker, "169.254.169.254")
+    mocker.patch.object(action_runner, "publish_event", AsyncMock())
+    draft = IntegrationState(type_value="wellsfargo", configurations=[
+        {"action_value": "auth", "data": auth("https://metadata.internal.example/x/")}])
+    with respx.mock(assert_all_called=False) as mock:
+        anything = mock.route().mock(return_value=httpx.Response(200, json=LOGGED_IN))
+        result = await action_runner.execute_action(integration_id=None, action_id="auth", integration_state=draft)
+    assert result["valid_credentials"] is False and "private or reserved" in result["error"]
+    assert "s3cret" not in result["error"]
+    assert not anything.called
+
+
+@pytest.mark.asyncio
+async def test_a_redirect_from_the_login_is_not_followed():
+    """A redirect could send the password on to another host: it ends the check instead."""
+    with respx.mock(assert_all_called=False) as mock:
+        mock.get(url__startswith=LOGIN_URL).mock(
+            return_value=httpx.Response(302, headers={"Location": "https://169.254.169.254/x"}))
+        elsewhere = mock.route(host="169.254.169.254").mock(return_value=httpx.Response(200, json=LOGGED_IN))
+        with pytest.raises(IntegrationBadResponseError) as error:
+            await check()
+    assert not elsewhere.called
+    assert "s3cret" not in str(error.value)
