@@ -976,3 +976,20 @@ async def test_a_gundi_timeout_puts_no_observation_data_in_the_failure_event(api
     assert is_retryable_failure(raised.value)  # still a connection problem, retried
     for text in await failure_event_texts(raised.value, integration, mocker):
         assert name not in text
+
+
+@pytest.mark.asyncio
+async def test_an_error_while_splitting_a_refused_batch_doesnt_carry_gundis_refusal(api, state, sent, warnings,
+                                                                                    integration):
+    """The refusal's text may quote the observations; an error in a half must not carry it as its context, or the
+    runner's failure event would print it in the traceback."""
+    api.add("1001", NOW - MINUTE)
+    api.add("1002", NOW - MINUTE)
+    sent.side_effect = [GundiAPIError(status_code=400, detail="bad observation QUOTED-DATA"), RuntimeError("bug")]
+    with pytest.raises(RuntimeError) as raised:
+        await pull(integration)
+    chain, error = [], raised.value
+    while error is not None:
+        chain.append(error)
+        error = error.__cause__ or error.__context__
+    assert not any("QUOTED-DATA" in str(link) for link in chain)

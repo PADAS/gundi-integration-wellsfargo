@@ -576,13 +576,16 @@ class _ObservationsPuller:
                 return
             if self.split_requests_left < 2:
                 raise
-            self.split_requests_left -= 2
-            half = len(chunk) // 2
-            await self._post(chunk[:half], accepted, refused)
-            await self._post(chunk[half:], accepted, refused)
+        else:
+            self.sent += len(chunk)
+            accepted.extend(unit for unit, _ in chunk)
             return
-        self.sent += len(chunk)
-        accepted.extend(unit for unit, _ in chunk)
+        # Split outside the except block, so an error in a half never carries Gundi's refusal (and its text, which
+        # may quote the observations) as its context.
+        self.split_requests_left -= 2
+        half = len(chunk) // 2
+        await self._post(chunk[:half], accepted, refused)
+        await self._post(chunk[half:], accepted, refused)
 
     async def send(self, units: List[Unit], cursors: Dict[str, int]) -> bool:
         """Send the positions in batches, moving each unit's cursor once Gundi has answered its position; False if
