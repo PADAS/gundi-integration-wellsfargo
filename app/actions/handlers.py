@@ -25,11 +25,12 @@ import httpx
 import pydantic
 import stamina
 from gundi_core.events import LogLevel
+from gundi_client_v2.errors import GundiAPIError
 from gundi_core.schemas.v2 import Integration
 
 from app import settings
 from app.services.action_scheduler import crontab_schedule
-from app.services.activity_logger import activity_logger, log_action_activity
+from app.services.activity_logger import activity_logger, ephemeral_run, log_action_activity
 from app.services.errors import (
     IntegrationAuthError,
     IntegrationBadResponseError,
@@ -41,6 +42,7 @@ from app.services.errors import (
 )
 from app.services.gundi import GUNDI_API_RETRY, send_observations_to_gundi
 from app.services.state import IntegrationStateManager
+from app.services.url_policy import validate_outbound_url
 from app.services.utils import find_config_for_action
 from . import client
 from .client import (
@@ -328,6 +330,34 @@ async def _with_retries(func, *args, **kwargs):
 
 # Authentication
 
+def _without_observations(error: Exception) -> Exception:
+    """A failed send's error without the request. The runner puts a failed request's body (the observations) and the
+    error text in the portal's Logs tab. Gundi's answer may quote the observations, so it is kept to its status; a
+    timeout or connection error keeps its type and message, which name no data. Either way the retry verdict is
+    unchanged."""
+    if isinstance(error, GundiAPIError):
+        return GundiAPIError(status_code=error.status_code)
+    if isinstance(error, httpx.HTTPStatusError):
+        return GundiAPIError(status_code=error.response.status_code)
+    try:
+        return type(error)(str(error))
+    except Exception:
+        return httpx.TransportError(str(error))
+
+
+async def _check_draft_connection_url(endpoint: str):
+    """Apply the runner's outbound URL policy for drafts to the Connection URL.
+
+    On a draft (ephemeral) run the runner checks only the draft's base_url, but Wells Fargo uses the Connection URL
+    in the submitted Authentication settings, which is just as request-controlled, and sends the password to it.
+    Saved integrations are left alone, as the runner leaves their base_url. Raises ValueError, with text that names
+    only the host and resolved address, when refused.
+    """
+    if not (ephemeral_run.get() and settings.EPHEMERAL_BASE_URL_BLOCK_PRIVATE_ADDRESSES):
+        return
+    await validate_outbound_url(endpoint, allowlist=settings.EPHEMERAL_BASE_URL_ALLOWLIST, what="Connection URL")
+
+
 @action_title("Authentication")
 async def action_auth(integration: Integration, action_config: AuthenticateConfig):
     """Check the Wells Fargo credentials by logging in, for the portal's connection test.
@@ -338,6 +368,10 @@ async def action_auth(integration: Integration, action_config: AuthenticateConfi
         credentials = _get_credentials(integration, auth_config=action_config)
     except IntegrationConfigurationError as e:
         return {"valid_credentials": False, "error": e.message}
+    try:
+        await _check_draft_connection_url(credentials.endpoint)
+    except ValueError as e:
+        return {"valid_credentials": False, "error": str(e)}
     try:
         await client.login(credentials.endpoint, credentials.username, credentials.password.get_secret_value())
     except WellsFargoAuthError as e:
@@ -542,13 +576,16 @@ class _ObservationsPuller:
                 return
             if self.split_requests_left < 2:
                 raise
-            self.split_requests_left -= 2
-            half = len(chunk) // 2
-            await self._post(chunk[:half], accepted, refused)
-            await self._post(chunk[half:], accepted, refused)
+        else:
+            self.sent += len(chunk)
+            accepted.extend(unit for unit, _ in chunk)
             return
-        self.sent += len(chunk)
-        accepted.extend(unit for unit, _ in chunk)
+        # Split outside the except block, so an error in a half never carries Gundi's refusal (and its text, which
+        # may quote the observations) as its context.
+        self.split_requests_left -= 2
+        half = len(chunk) // 2
+        await self._post(chunk[:half], accepted, refused)
+        await self._post(chunk[half:], accepted, refused)
 
     async def send(self, units: List[Unit], cursors: Dict[str, int]) -> bool:
         """Send the positions in batches, moving each unit's cursor once Gundi has answered its position; False if
@@ -574,8 +611,9 @@ class _ObservationsPuller:
                     answered = list(accepted)
                     if refused and (accepted or len(batch) == 1):
                         self.rejected += len(refused)
-                        logger.warning("Gundi refused the positions of units %s; skipped (%s; integration %s)",
-                                       ", ".join(unit.uid for unit in refused), self.refusal, self.integration_id)
+                        logger.warning("Gundi refused the positions of units %s; skipped (HTTP %s; integration %s)",
+                                       ", ".join(unit.uid for unit in refused), source_status_code(self.refusal),
+                                       self.integration_id)
                         answered += refused
                     if answered:
                         for unit in answered:
@@ -584,6 +622,8 @@ class _ObservationsPuller:
                                     "the unit cursors")
         except _SendTimeUp:
             complete = False
+        except (GundiAPIError, httpx.HTTPError) as e:
+            raise _without_observations(e) from None
         return complete
 
     def new_units(self, units: List[Unit], cursors: Dict[str, int], now: float) -> List[Unit]:
