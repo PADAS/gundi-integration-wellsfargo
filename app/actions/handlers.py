@@ -29,7 +29,7 @@ from gundi_core.schemas.v2 import Integration
 
 from app import settings
 from app.services.action_scheduler import crontab_schedule
-from app.services.activity_logger import activity_logger, log_action_activity
+from app.services.activity_logger import activity_logger, ephemeral_run, log_action_activity
 from app.services.errors import (
     IntegrationAuthError,
     IntegrationBadResponseError,
@@ -41,6 +41,7 @@ from app.services.errors import (
 )
 from app.services.gundi import GUNDI_API_RETRY, send_observations_to_gundi
 from app.services.state import IntegrationStateManager
+from app.services.url_policy import validate_outbound_url
 from app.services.utils import find_config_for_action
 from . import client
 from .client import (
@@ -328,6 +329,19 @@ async def _with_retries(func, *args, **kwargs):
 
 # Authentication
 
+async def _check_draft_connection_url(endpoint: str):
+    """Apply the runner's outbound URL policy for drafts to the Connection URL.
+
+    On a draft (ephemeral) run the runner checks only the draft's base_url, but Wells Fargo uses the Connection URL
+    in the submitted Authentication settings, which is just as request-controlled, and sends the password to it.
+    Saved integrations are left alone, as the runner leaves their base_url. Raises ValueError, with text that names
+    only the host and resolved address, when refused.
+    """
+    if not (ephemeral_run.get() and settings.EPHEMERAL_BASE_URL_BLOCK_PRIVATE_ADDRESSES):
+        return
+    await validate_outbound_url(endpoint, allowlist=settings.EPHEMERAL_BASE_URL_ALLOWLIST, what="Connection URL")
+
+
 @action_title("Authentication")
 async def action_auth(integration: Integration, action_config: AuthenticateConfig):
     """Check the Wells Fargo credentials by logging in, for the portal's connection test.
@@ -338,6 +352,10 @@ async def action_auth(integration: Integration, action_config: AuthenticateConfi
         credentials = _get_credentials(integration, auth_config=action_config)
     except IntegrationConfigurationError as e:
         return {"valid_credentials": False, "error": e.message}
+    try:
+        await _check_draft_connection_url(credentials.endpoint)
+    except ValueError as e:
+        return {"valid_credentials": False, "error": str(e)}
     try:
         await client.login(credentials.endpoint, credentials.username, credentials.password.get_secret_value())
     except WellsFargoAuthError as e:
