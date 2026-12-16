@@ -25,6 +25,7 @@ import httpx
 import pydantic
 import stamina
 from gundi_core.events import LogLevel
+from gundi_client_v2.errors import GundiAPIError
 from gundi_core.schemas.v2 import Integration
 
 from app import settings
@@ -329,6 +330,21 @@ async def _with_retries(func, *args, **kwargs):
 
 # Authentication
 
+def _without_observations(error: Exception) -> Exception:
+    """A failed send's error without the request. The runner puts a failed request's body (the observations) and the
+    error text in the portal's Logs tab. Gundi's answer may quote the observations, so it is kept to its status; a
+    timeout or connection error keeps its type and message, which name no data. Either way the retry verdict is
+    unchanged."""
+    if isinstance(error, GundiAPIError):
+        return GundiAPIError(status_code=error.status_code)
+    if isinstance(error, httpx.HTTPStatusError):
+        return GundiAPIError(status_code=error.response.status_code)
+    try:
+        return type(error)(str(error))
+    except Exception:
+        return httpx.TransportError(str(error))
+
+
 async def _check_draft_connection_url(endpoint: str):
     """Apply the runner's outbound URL policy for drafts to the Connection URL.
 
@@ -592,8 +608,9 @@ class _ObservationsPuller:
                     answered = list(accepted)
                     if refused and (accepted or len(batch) == 1):
                         self.rejected += len(refused)
-                        logger.warning("Gundi refused the positions of units %s; skipped (%s; integration %s)",
-                                       ", ".join(unit.uid for unit in refused), self.refusal, self.integration_id)
+                        logger.warning("Gundi refused the positions of units %s; skipped (HTTP %s; integration %s)",
+                                       ", ".join(unit.uid for unit in refused), source_status_code(self.refusal),
+                                       self.integration_id)
                         answered += refused
                     if answered:
                         for unit in answered:
@@ -602,6 +619,8 @@ class _ObservationsPuller:
                                     "the unit cursors")
         except _SendTimeUp:
             complete = False
+        except (GundiAPIError, httpx.HTTPError) as e:
+            raise _without_observations(e) from None
         return complete
 
     def new_units(self, units: List[Unit], cursors: Dict[str, int], now: float) -> List[Unit]:

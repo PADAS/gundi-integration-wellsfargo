@@ -914,3 +914,65 @@ async def test_a_failed_login_leaks_no_password_to_a_failure_event(api, state, s
                                           classify_heuristics=True)
     events = [call.kwargs["event"].json() for mock in (activity, published) for call in mock.call_args_list]
     assert events and not [event for event in events if PASSWORD in event]
+
+
+# A failed send keeps the observations out of the portal's Logs tab
+
+def gundi_error_with_request(status, name):
+    """A GundiAPIError as gundi-client-v2 raises it: chained from httpx's error, which holds the request (the
+    observations) and Gundi's answer quoting them."""
+    request = httpx.Request("POST", "https://gundi.example.test/v2/observations/", json=[{"source_name": name}])
+    response = httpx.Response(status, request=request, text=f'{{"detail": "bad observation for {name}"}}')
+    try:
+        try:
+            response.raise_for_status()
+        except httpx.HTTPStatusError as cause:
+            raise GundiAPIError(status_code=status, detail=response.text) from cause
+    except GundiAPIError as error:
+        return error
+
+
+def gundi_timeout_with_request(name):
+    request = httpx.Request("POST", "https://gundi.example.test/v2/observations/", json=[{"source_name": name}])
+    return httpx.ReadTimeout("timed out", request=request)
+
+
+async def failure_event_texts(error, integration, mocker):
+    from app.services import action_runner
+    publish = mocker.patch.object(action_runner, "publish_event", AsyncMock())
+    try:
+        raise error
+    except Exception as e:
+        response = await action_runner._handle_error(e, str(integration.id), "pull_observations")
+    published = str([call.kwargs or call.args for call in publish.call_args_list])
+    return [response.body.decode(), published, str(error),
+            "".join(traceback.format_exception(type(error), error, error.__traceback__))]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status, retryable", [(503, True), (400, False)])
+async def test_a_failed_send_puts_no_observation_data_in_the_failure_event(api, state, sent, warnings, integration,
+                                                                         mocker, status, retryable):
+    name = "QUOTED-UNIT-NAME"
+    api.add("1001", NOW - MINUTE, name=name)
+    api.add("1002", NOW - MINUTE)  # Gundi refusing every position of a batch ends the run
+    sent.side_effect = gundi_error_with_request(status, name)
+    with pytest.raises(GundiAPIError) as raised:
+        await pull(integration)
+    error = raised.value
+    assert error.status_code == status and is_retryable_failure(error) is retryable  # the retry verdict is kept
+    for text in await failure_event_texts(error, integration, mocker):
+        assert name not in text
+
+
+@pytest.mark.asyncio
+async def test_a_gundi_timeout_puts_no_observation_data_in_the_failure_event(api, state, sent, warnings, integration,
+                                                                            mocker):
+    name = "QUOTED-UNIT-NAME"
+    api.add("1001", NOW - MINUTE, name=name)
+    sent.side_effect = gundi_timeout_with_request(name)
+    with pytest.raises(httpx.ReadTimeout) as raised:
+        await pull(integration)
+    assert is_retryable_failure(raised.value)  # still a connection problem, retried
+    for text in await failure_event_texts(raised.value, integration, mocker):
+        assert name not in text
